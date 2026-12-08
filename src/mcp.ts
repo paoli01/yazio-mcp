@@ -7,7 +7,7 @@
  * without being told to, and kept short because every word costs tokens.
  */
 
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 import { dateRange, resolveDate, todayAtOffset } from "./dates";
@@ -52,6 +52,20 @@ Amounts are grams, or ml for drinks. Dates default to today.
 
 After writing anything to the diary, tell the user the macros of that meal, the day's macros totals so far
 and the calories left.`;
+
+/** Same diary, but this deployment cannot change it. */
+const INSTRUCTIONS_READ_ONLY = `The user's food and calorie diary, read-only. Use it for anything about
+eating, nutrition or weight: what they ate, calories or protein against their goal, weekly averages,
+a nutrient over time, their targets. Do not guess nutrition values or ask for numbers they already track.
+
+This connector cannot log, change or delete anything; the user does that in the Yazio app.
+list_food_log names what was eaten, meal by meal. Ids are for your own next call, not for the user.
+Amounts are grams, or ml for drinks. Dates default to today.`;
+
+interface ServerOptions {
+  /** Leave out every tool that writes to the diary or the user's foods. */
+  readOnly?: boolean;
+}
 
 /** Said in both write tools, because that is where the model decides what to report. */
 const REPORT_BACK =
@@ -110,11 +124,18 @@ function toolError(error: unknown, onSessionRejected?: () => void) {
  * Worker can answer 401 and have the client renew instead of leaving the user
  * to reconnect by hand.
  */
-export function createServer(session: Session, onSessionRejected?: () => void): McpServer {
+export function createServer(
+  session: Session,
+  onSessionRejected?: () => void,
+  options: ServerOptions = {},
+): McpServer {
   const server = new McpServer(
-    { name: "yazio", title: "Yazio food and calorie diary", version: "1.0.0" },
-    { instructions: INSTRUCTIONS },
+    { name: "yazio", title: "Yazio food and calorie diary", version: "1.1.0" },
+    { instructions: options.readOnly ? INSTRUCTIONS_READ_ONLY : INSTRUCTIONS },
   );
+
+  /** Every tool that changes something in Yazio; dropped in read-only mode. */
+  const writeTools: RegisteredTool[] = [];
 
   const yazio = new YazioService(session);
   const today = todayAtOffset(session.timezoneOffsetMinutes ?? 0);
@@ -212,61 +233,63 @@ export function createServer(session: Session, onSessionRejected?: () => void): 
     },
   );
 
-  server.registerTool(
-    "create_product",
-    {
-      title: "Create a food of your own",
-      description:
-        "Add a food the Yazio catalogue does not have, so it can be logged now and reused later. " +
-        "Give nutrition per 100 g/ml, off the label. The food is private to the user, and " +
-        "search_products will not find it — list_my_products is where it turns up afterwards. " +
-        "Pass the product_id it returns straight to log_food.",
-      inputSchema: z.object({
-        name: z.string().min(3).describe("What the user calls this food."),
-        kcal_per_100: z.number().min(0).describe("Calories in 100 g (or 100 ml)."),
-        protein_per_100: z.number().min(0).describe("Protein in grams per 100."),
-        fat_per_100: z.number().min(0).describe("Fat in grams per 100."),
-        carb_per_100: z.number().min(0).describe("Carbs in grams per 100."),
-        base_unit: z
-          .enum(["g", "ml"])
-          .optional()
-          .describe("ml for drinks, g for everything else. Default: g."),
-        category: z
-          .enum(PRODUCT_CATEGORIES)
-          .optional()
-          .describe("Default: miscellaneous, which is always safe."),
-        servings: z
-          .array(
-            z.object({
-              serving: z.enum(SERVING_NAMES).describe("Portion name the app understands."),
-              amount: z.number().positive().describe("How many g/ml one such portion weighs."),
-            }),
-          )
-          .max(10)
-          .optional()
-          .describe('Named portions, e.g. one "slice" = 30 g. Default: portion = 100.'),
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-    },
-    async (args) => {
-      try {
-        const product = await yazio.createProduct({
-          name: args.name,
-          baseUnit: args.base_unit ?? "g",
-          category: args.category ?? "miscellaneous",
-          per100: {
-            kcal: args.kcal_per_100,
-            protein: args.protein_per_100,
-            fat: args.fat_per_100,
-            carb: args.carb_per_100,
-          },
-          servings: args.servings ?? [],
-        });
-        return text(`Created.\n${formatProduct(product)}\nLog it with log_food.`);
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+  writeTools.push(
+    server.registerTool(
+      "create_product",
+      {
+        title: "Create a food of your own",
+        description:
+          "Add a food the Yazio catalogue does not have, so it can be logged now and reused later. " +
+          "Give nutrition per 100 g/ml, off the label. The food is private to the user, and " +
+          "search_products will not find it — list_my_products is where it turns up afterwards. " +
+          "Pass the product_id it returns straight to log_food.",
+        inputSchema: z.object({
+          name: z.string().min(3).describe("What the user calls this food."),
+          kcal_per_100: z.number().min(0).describe("Calories in 100 g (or 100 ml)."),
+          protein_per_100: z.number().min(0).describe("Protein in grams per 100."),
+          fat_per_100: z.number().min(0).describe("Fat in grams per 100."),
+          carb_per_100: z.number().min(0).describe("Carbs in grams per 100."),
+          base_unit: z
+            .enum(["g", "ml"])
+            .optional()
+            .describe("ml for drinks, g for everything else. Default: g."),
+          category: z
+            .enum(PRODUCT_CATEGORIES)
+            .optional()
+            .describe("Default: miscellaneous, which is always safe."),
+          servings: z
+            .array(
+              z.object({
+                serving: z.enum(SERVING_NAMES).describe("Portion name the app understands."),
+                amount: z.number().positive().describe("How many g/ml one such portion weighs."),
+              }),
+            )
+            .max(10)
+            .optional()
+            .describe('Named portions, e.g. one "slice" = 30 g. Default: portion = 100.'),
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      },
+      async (args) => {
+        try {
+          const product = await yazio.createProduct({
+            name: args.name,
+            baseUnit: args.base_unit ?? "g",
+            category: args.category ?? "miscellaneous",
+            per100: {
+              kcal: args.kcal_per_100,
+              protein: args.protein_per_100,
+              fat: args.fat_per_100,
+              carb: args.carb_per_100,
+            },
+            servings: args.servings ?? [],
+          });
+          return text(`Created.\n${formatProduct(product)}\nLog it with log_food.`);
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
   server.registerTool(
@@ -298,122 +321,128 @@ export function createServer(session: Session, onSessionRejected?: () => void): 
     },
   );
 
-  server.registerTool(
-    "delete_product",
-    {
-      title: "Delete a food of the user's own",
-      description:
-        "Remove a food the user created. Only their own foods can go — the Yazio catalogue cannot. " +
-        "Diary entries already logged with it stay as they are; delete those separately if the " +
-        "user wants them gone too.",
-      inputSchema: z.object({
-        product_id: z.string().describe("From list_my_products or create_product."),
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-    },
-    async ({ product_id }) => {
-      try {
-        const product = await yazio.deleteProduct(product_id);
-        return text(`Deleted "${product.name}" from the user's own foods.`);
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+  writeTools.push(
+    server.registerTool(
+      "delete_product",
+      {
+        title: "Delete a food of the user's own",
+        description:
+          "Remove a food the user created. Only their own foods can go — the Yazio catalogue cannot. " +
+          "Diary entries already logged with it stay as they are; delete those separately if the " +
+          "user wants them gone too.",
+        inputSchema: z.object({
+          product_id: z.string().describe("From list_my_products or create_product."),
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+      },
+      async ({ product_id }) => {
+        try {
+          const product = await yazio.deleteProduct(product_id);
+          return text(`Deleted "${product.name}" from the user's own foods.`);
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
-  server.registerTool(
-    "log_food",
-    {
-      title: "Log food to the diary",
-      description:
-        "Write products into the diary — a whole meal in one call. Per item give `amount` in " +
-        "grams/ml, or `serving` plus `serving_quantity`. Returns an entry_id and a product_id per " +
-        `item and the new day total. Nothing is written unless every item is valid. ${REPORT_BACK}`,
-      inputSchema: z.object({
-        meal: mealArg,
-        items: z
-          .array(
-            z.object({
-              product_id: z
-                .string()
-                .describe(
-                  "From search_products, get_recent_products, list_food_log or create_product.",
-                ),
-              amount: z.number().positive().optional().describe("Grams, or ml for drinks."),
-              serving: z.string().optional().describe("Portion name from get_product."),
-              serving_quantity: z
-                .number()
-                .positive()
-                .optional()
-                .describe("How many portions. Default: 1. Only with `serving`."),
-            }),
-          )
-          .min(1)
-          .max(MAX_LOG_ITEMS)
-          .describe("Products for one meal on one day."),
-        date: dateArg,
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-    },
-    async ({ meal, items, date }) => {
-      try {
-        const day = resolveDate(date, today);
-        const logged = await yazio.logFood(
-          day,
-          items.map((item) => ({
-            productId: item.product_id,
-            meal,
-            amount: item.amount,
-            serving: item.serving,
-            servingQuantity: item.serving_quantity,
-          })),
-        );
+  writeTools.push(
+    server.registerTool(
+      "log_food",
+      {
+        title: "Log food to the diary",
+        description:
+          "Write products into the diary — a whole meal in one call. Per item give `amount` in " +
+          "grams/ml, or `serving` plus `serving_quantity`. Returns an entry_id and a product_id per " +
+          `item and the new day total. Nothing is written unless every item is valid. ${REPORT_BACK}`,
+        inputSchema: z.object({
+          meal: mealArg,
+          items: z
+            .array(
+              z.object({
+                product_id: z
+                  .string()
+                  .describe(
+                    "From search_products, get_recent_products, list_food_log or create_product.",
+                  ),
+                amount: z.number().positive().optional().describe("Grams, or ml for drinks."),
+                serving: z.string().optional().describe("Portion name from get_product."),
+                serving_quantity: z
+                  .number()
+                  .positive()
+                  .optional()
+                  .describe("How many portions. Default: 1. Only with `serving`."),
+              }),
+            )
+            .min(1)
+            .max(MAX_LOG_ITEMS)
+            .describe("Products for one meal on one day."),
+          date: dateArg,
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      },
+      async ({ meal, items, date }) => {
+        try {
+          const day = resolveDate(date, today);
+          const logged = await yazio.logFood(
+            day,
+            items.map((item) => ({
+              productId: item.product_id,
+              meal,
+              amount: item.amount,
+              serving: item.serving,
+              servingQuantity: item.serving_quantity,
+            })),
+          );
 
-        // The entries are saved; a failing summary must not make this look failed.
-        const summary = await yazio.daySummary(day).catch(() => null);
-        return text(formatLogged(day, meal, logged, summary));
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+          // The entries are saved; a failing summary must not make this look failed.
+          const summary = await yazio.daySummary(day).catch(() => null);
+          return text(formatLogged(day, meal, logged, summary));
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
-  server.registerTool(
-    "quick_add_food",
-    {
-      title: "Quick-add calories",
-      description:
-        "Log calories with no product behind them — Yazio's Quick Add. For a one-off: a restaurant " +
-        "dish, a friend's cooking, a number off a menu. Use create_product instead when the user " +
-        `will eat this again and wants it by name later. ${REPORT_BACK}`,
-      inputSchema: z.object({
-        meal: mealArg,
-        items: z
-          .array(
-            z.object({
-              name: z.string().min(1).describe("What it was, as the user would name it."),
-              kcal: z.number().min(0).describe("Calories actually eaten, not per 100 g."),
-              protein: z.number().min(0).optional().describe("Grams eaten."),
-              fat: z.number().min(0).optional().describe("Grams eaten."),
-              carb: z.number().min(0).optional().describe("Grams eaten."),
-            }),
-          )
-          .min(1)
-          .max(MAX_LOG_ITEMS),
-        date: dateArg,
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-    },
-    async ({ meal, items, date }) => {
-      try {
-        const day = resolveDate(date, today);
-        const added = await yazio.quickAdd(day, meal, items);
-        const summary = await yazio.daySummary(day).catch(() => null);
-        return text(formatQuickAdded(day, meal, added, summary));
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+  writeTools.push(
+    server.registerTool(
+      "quick_add_food",
+      {
+        title: "Quick-add calories",
+        description:
+          "Log calories with no product behind them — Yazio's Quick Add. For a one-off: a restaurant " +
+          "dish, a friend's cooking, a number off a menu. Use create_product instead when the user " +
+          `will eat this again and wants it by name later. ${REPORT_BACK}`,
+        inputSchema: z.object({
+          meal: mealArg,
+          items: z
+            .array(
+              z.object({
+                name: z.string().min(1).describe("What it was, as the user would name it."),
+                kcal: z.number().min(0).describe("Calories actually eaten, not per 100 g."),
+                protein: z.number().min(0).optional().describe("Grams eaten."),
+                fat: z.number().min(0).optional().describe("Grams eaten."),
+                carb: z.number().min(0).optional().describe("Grams eaten."),
+              }),
+            )
+            .min(1)
+            .max(MAX_LOG_ITEMS),
+          date: dateArg,
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      },
+      async ({ meal, items, date }) => {
+        try {
+          const day = resolveDate(date, today);
+          const added = await yazio.quickAdd(day, meal, items);
+          const summary = await yazio.daySummary(day).catch(() => null);
+          return text(formatQuickAdded(day, meal, added, summary));
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
   server.registerTool(
@@ -435,28 +464,30 @@ export function createServer(session: Session, onSessionRejected?: () => void): 
     },
   );
 
-  server.registerTool(
-    "delete_food_log_entries",
-    {
-      title: "Delete diary entries",
-      description: "Remove logged items by entry_id, not by product id. Cannot be undone.",
-      inputSchema: z.object({
-        entry_ids: z
-          .array(z.string())
-          .min(1)
-          .max(MAX_LOG_ITEMS)
-          .describe("From list_food_log, log_food or quick_add_food."),
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-    },
-    async ({ entry_ids }) => {
-      try {
-        await yazio.deleteEntries(entry_ids);
-        return text(`Deleted ${entry_ids.length} entr${entry_ids.length === 1 ? "y" : "ies"}.`);
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+  writeTools.push(
+    server.registerTool(
+      "delete_food_log_entries",
+      {
+        title: "Delete diary entries",
+        description: "Remove logged items by entry_id, not by product id. Cannot be undone.",
+        inputSchema: z.object({
+          entry_ids: z
+            .array(z.string())
+            .min(1)
+            .max(MAX_LOG_ITEMS)
+            .describe("From list_food_log, log_food or quick_add_food."),
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+      },
+      async ({ entry_ids }) => {
+        try {
+          await yazio.deleteEntries(entry_ids);
+          return text(`Deleted ${entry_ids.length} entr${entry_ids.length === 1 ? "y" : "ies"}.`);
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
   server.registerTool(
@@ -526,31 +557,33 @@ export function createServer(session: Session, onSessionRejected?: () => void): 
     },
   );
 
-  server.registerTool(
-    "log_water",
-    {
-      title: "Set water drunk",
-      description:
-        "Set how much water the user has drunk on a day, in millilitres. This replaces the day's " +
-        "total rather than adding to it — read the current figure from get_daily_summary first if " +
-        "the user says 'another glass'.",
-      inputSchema: z.object({
-        milliliters: z.number().min(0).max(MAX_WATER_ML).describe("The day's total, in ml."),
-        date: dateArg,
-      }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-    },
-    async ({ milliliters, date }) => {
-      try {
-        const day = resolveDate(date, today);
-        await yazio.setWater(day, milliliters);
-        const summary = await yazio.daySummary(day).catch(() => null);
-        const goal = summary && summary.waterGoal > 0 ? ` of ${summary.waterGoal} ml` : "";
-        return text(`Water on ${day}: ${milliliters} ml${goal}.`);
-      } catch (error) {
-        return toolError(error, onSessionRejected);
-      }
-    },
+  writeTools.push(
+    server.registerTool(
+      "log_water",
+      {
+        title: "Set water drunk",
+        description:
+          "Set how much water the user has drunk on a day, in millilitres. This replaces the day's " +
+          "total rather than adding to it — read the current figure from get_daily_summary first if " +
+          "the user says 'another glass'.",
+        inputSchema: z.object({
+          milliliters: z.number().min(0).max(MAX_WATER_ML).describe("The day's total, in ml."),
+          date: dateArg,
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      },
+      async ({ milliliters, date }) => {
+        try {
+          const day = resolveDate(date, today);
+          await yazio.setWater(day, milliliters);
+          const summary = await yazio.daySummary(day).catch(() => null);
+          const goal = summary && summary.waterGoal > 0 ? ` of ${summary.waterGoal} ml` : "";
+          return text(`Water on ${day}: ${milliliters} ml${goal}.`);
+        } catch (error) {
+          return toolError(error, onSessionRejected);
+        }
+      },
+    ),
   );
 
   server.registerTool(
@@ -591,6 +624,10 @@ export function createServer(session: Session, onSessionRejected?: () => void): 
       }
     },
   );
+
+  // Removed rather than disabled: a removed tool is gone from tools/list, so the
+  // model never sees it and its description costs no tokens.
+  if (options.readOnly) for (const tool of writeTools) tool.remove();
 
   return server;
 }

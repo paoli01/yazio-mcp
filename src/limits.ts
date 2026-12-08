@@ -26,6 +26,10 @@ export interface Env {
   TOKEN_LIMIT?: RateLimit;
   /** The MCP endpoint, keyed by session. */
   MCP_LIMIT?: RateLimit;
+  /** Secrets; see `src/config.ts`. */
+  ALLOWED_EMAILS?: string;
+  TOKEN_SECRET?: string;
+  READ_ONLY?: string;
 }
 
 /** Every caller Cloudflare gave no IP for shares this one, rather than a key of "". */

@@ -7,17 +7,49 @@ against your goals.
 It runs as a **custom connector** in claude.ai (web, desktop, mobile), and works the same way in
 ChatGPT and Codex — the client calls it from its side, so there is nothing to run locally.
 
+> [!NOTE]
+> This is a hardened fork of [iamnalinor/yazio-mcp](https://github.com/iamnalinor/yazio-mcp) by
+> Albert Zuev. It adds an email allowlist, optional token encryption and a read-only mode, and stops
+> private products leaking between users through a shared cache. See [Security](#security).
+
 ## Setup
 
 ### 1. Deploy
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/iamnalinor/yazio-mcp)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/paoli01/yazio-mcp)
 
 The button signs you in to Cloudflare, copies this repository into your own GitHub account and
-deploys it from there. Nothing to install, and nothing to fill in: no secrets, no variables, no KV
-namespace, no database. (The two rate limiters are bindings, but they are declared in
-`wrangler.jsonc` and need no provisioning.) Note the `*.workers.dev` URL it gives you at the end —
-you need it below.
+deploys it from there. No KV namespace, no database. (The two rate limiters are bindings, but they
+are declared in `wrangler.jsonc` and need no provisioning.) Note the `*.workers.dev` URL it gives you
+at the end — you need it below.
+
+### 2. Configure
+
+**A fresh deployment accepts nobody until `ALLOWED_EMAILS` is set.** That is deliberate: an
+unconfigured Worker would otherwise be an open proxy anyone could test Yazio passwords through.
+
+All three settings are Worker **secrets**, not variables, because `wrangler deploy` rewrites plain
+variables on every deploy and secrets survive it. Set them in the Cloudflare dashboard (Worker →
+Settings → Variables and Secrets → type **Secret**) or from a terminal:
+
+```bash
+# Required: the Yazio email(s) allowed to sign in, comma-separated. "*" lets anyone in.
+bunx wrangler secret put ALLOWED_EMAILS
+
+# Strongly recommended: encrypts the tokens the Worker issues. Any long random string.
+openssl rand -base64 48 | bunx wrangler secret put TOKEN_SECRET
+
+# Optional: "true" hides every tool that writes to your diary.
+bunx wrangler secret put READ_ONLY
+```
+
+| Secret           | Without it                                                                                        | With it                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `ALLOWED_EMAILS` | Nobody can sign in                                                                                | Only listed emails reach Yazio's login; others are refused before their password is sent |
+| `TOKEN_SECRET`   | Tokens are readable base64 holding your Yazio session, and anyone can mint one the Worker accepts | Tokens are AES-256-GCM sealed: unreadable, and only ones this Worker issued are accepted |
+| `READ_ONLY`      | All 15 tools                                                                                      | The 9 reading tools only; fewer tool descriptions in the model's context                 |
+
+Changing `TOKEN_SECRET` invalidates every token already issued, so you reconnect the connector once.
 
 <details>
 <summary>Or from a terminal</summary>
@@ -36,7 +68,7 @@ bun run deploy
 
 </details>
 
-### 2. Add it to Claude
+### 3. Add it to Claude
 
 Settings → Connectors → **Add custom connector**:
 
@@ -45,9 +77,12 @@ Settings → Connectors → **Add custom connector**:
 - **OAuth Client Secret** — your **Yazio password**
 
 Claude then runs the OAuth flow by itself. There is no login page and none is needed: those two
-fields already are the credentials. The Worker exchanges them with Yazio once, hands Claude back
-Yazio's own 48-hour token, and forgets both. Claude renews it through Yazio's refresh grant, so the
-password is never sent again.
+fields already are the credentials. The Worker exchanges them with Yazio for Yazio's own 48-hour
+token, hands that back to Claude, and keeps neither.
+
+Your password is not sent only once, though. Claude stores it as the connector's client secret and
+sends it again with every renewal, about every 48 hours; the Worker signs in to Yazio again with it
+rather than spending Yazio's refresh grant (see [Security](#security) for why).
 
 ### Or add it to ChatGPT
 
@@ -84,21 +119,28 @@ If you don't have password (e.g. registered via Google), reset it [here](https:/
 
 ## Tools
 
-| Tool                      | What it does                                                                                   |
-| ------------------------- | ---------------------------------------------------------------------------------------------- |
-| `search_products`         | Search the Yazio catalogue. Returns ids, kcal and macros per 100 g/ml, default portion         |
-| `get_product`             | One product in full, with every portion size Yazio knows for it                                |
-| `get_recent_products`     | What you eat regularly for a meal, with your usual portion                                     |
-| `create_product`          | Add a food Yazio does not have, private to you, and get its `product_id` back                  |
-| `log_food`                | Write products into the diary — a whole meal in one call                                       |
-| `quick_add_food`          | Log calories with no product behind them, the app's Quick Add                                  |
-| `list_food_log`           | The day's diary by meal, with the `entry_id` to delete a row and the `product_id` to repeat it |
-| `delete_food_log_entries` | Remove one or more entries by `entry_id`                                                       |
-| `get_daily_summary`       | Eaten versus goal for a day, or a day-by-day table plus averages (up to 31 days)               |
-| `get_nutrient_history`    | One nutrient day by day: fibre, sugar, sodium, a vitamin                                       |
-| `log_water`               | Set the day's water total in millilitres                                                       |
-| `list_exercises`          | Workouts logged for a day and what they burned                                                 |
-| `get_goals`               | Calorie, macro, water and step targets, diet split, restriction, current and target weight     |
+| Tool                      | Writes | What it does                                                                                   |
+| ------------------------- | ------ | ---------------------------------------------------------------------------------------------- |
+| `search_products`         |        | Search the Yazio catalogue. Returns ids, kcal and macros per 100 g/ml, default portion         |
+| `get_product`             |        | One product in full, with every portion size Yazio knows for it                                |
+| `get_recent_products`     |        | What you eat regularly for a meal, with your usual portion                                     |
+| `list_my_products`        |        | The foods you created yourself                                                                 |
+| `create_product`          | ✓      | Add a food Yazio does not have, private to you, and get its `product_id` back                  |
+| `delete_product`          | ✓      | Take one of your own foods off your list                                                       |
+| `log_food`                | ✓      | Write products into the diary — a whole meal in one call                                       |
+| `quick_add_food`          | ✓      | Log calories with no product behind them, the app's Quick Add                                  |
+| `list_food_log`           |        | The day's diary by meal, with the `entry_id` to delete a row and the `product_id` to repeat it |
+| `delete_food_log_entries` | ✓      | Remove one or more entries by `entry_id`                                                       |
+| `get_daily_summary`       |        | Eaten versus goal for a day, or a day-by-day table plus averages (up to 31 days)               |
+| `get_nutrient_history`    |        | One nutrient day by day: fibre, sugar, salt, minerals, vitamins C, D and B12                   |
+| `log_water`               | ✓      | Set the day's water total in millilitres                                                       |
+| `list_exercises`          |        | Workouts logged for a day and what they burned                                                 |
+| `get_goals`               |        | Calorie, macro, water and step targets, diet split, restriction, current and target weight     |
+
+With `READ_ONLY` set, the six tools marked ✓ are not offered at all.
+
+Micronutrients are only as complete as Yazio's own data: many generic foods, and meals logged by
+photo, carry no vitamin values, so `get_nutrient_history` can read zero for a day you did eat them.
 
 Every write answers with the macros of that meal, the day's totals so far and the calories left, so
 Claude can report them back without a second call.
@@ -107,11 +149,26 @@ Claude can report them back without a second call.
 
 - **Your Yazio password goes to whoever runs the Worker.** Yazio offers third parties no OAuth,
   only a password grant, so there is no way around it. Deploy your own Worker rather than trusting
-  someone else's.
-- **Nothing is stored.** No database, no credential logging. The password exists only for
-  the duration of one `/token` request. Obtained token is returned to Claude.
-- **`/token` is an unauthenticated login proxy**, so it is rate-limited: 10 requests a minute per
-  IP, and 60 a minute per session on the MCP endpoint.
+  someone else's, and use a Yazio password you use nowhere else.
+- **`ALLOWED_EMAILS` closes the login proxy.** `/token` forwards credentials to Yazio's password
+  grant, so an open Worker lets anyone test passwords for any Yazio account through your Cloudflare
+  addresses. The allowlist is checked at `/authorize` and again at `/token`, before anything reaches
+  Yazio. Rate limits remain as a second line: 10 requests a minute per IP on `/token`, 60 a minute
+  per session on the MCP endpoint. Both are per Cloudflare location and fail open, so they are a
+  ceiling, not a guarantee.
+- **`TOKEN_SECRET` protects the tokens.** The access token carries your Yazio session, refresh token
+  included. Without the secret it is plain base64: anyone who sees it can use your account until it
+  expires, and anyone can mint a token the Worker accepts, using it to reach their own Yazio account
+  through yours. With it, tokens are sealed with AES-256-GCM, and access and refresh tokens cannot
+  be swapped for each other.
+- **Nothing is stored.** No database, no credential logging. The password exists in the Worker only
+  for the duration of one `/token` request. Cloudflare's observability is on in `wrangler.jsonc`,
+  so request URLs land in your Worker logs; the `/authorize` URL includes your email.
+- **The product cache is shared, so it holds catalogue products only.** It is keyed by product id
+  alone; a private product placed in it could be read by any other user of the same Worker who knew
+  its id. Private products are never cached.
+- **Tool output is untrusted text.** Product names come from Yazio's crowd-sourced catalogue and reach
+  the model verbatim. `READ_ONLY` limits what a prompt injection hidden in one could make the model do.
 - **The Yazio API is unofficial** (`https://yzapi.yazio.com/v20`) and can change without notice. It
   gates writes on the client's user agent — a request that does not look like the Android app is
   refused with `version_blocked`, so `src/yazio/api.ts` sends the app's own.
@@ -120,6 +177,10 @@ Claude can report them back without a second call.
   The connector never calls Yazio's refresh grant: it signs in again instead, which disturbs nothing.
   And when Yazio does turn a session down mid-call, the Worker answers `401` with
   `WWW-Authenticate`, so Claude renews and retries by itself rather than leaving you to reconnect.
+- **Use it for your own account.** The connector presents itself to Yazio as the Android app (user
+  agent and the app's public OAuth client) because Yazio refuses other clients. Yazio has not
+  endorsed it and may block it, and running it may not sit well with Yazio's terms. It is meant for
+  people reading their own diary, not for a hosted service.
 
 ## Limitations
 
@@ -173,3 +234,7 @@ bun run lint
 
 Both live scripts need `YAZIO_EMAIL` and `YAZIO_PASSWORD` in the environment or in a gitignored
 `.env`. Liveness check: `GET /health`.
+
+`wrangler dev` reads the Worker's own secrets from `.dev.vars`, which is gitignored: copy
+`.dev.vars.example` and put that same email in `ALLOWED_EMAILS`, or `bun run check` is refused at
+`/authorize`.

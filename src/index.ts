@@ -7,13 +7,15 @@
  *   /                     — MCP over HTTP, behind a bearer token
  *   /health               — unauthenticated liveness check
  *
- * Nothing to configure: no secrets, no variables, no storage. Every user brings
- * their own Yazio account. The only bindings are the rate limiters, which live
- * entirely in `wrangler.jsonc` and need no provisioning — see `src/limits.ts`.
+ * Three secrets configure it — ALLOWED_EMAILS, TOKEN_SECRET and READ_ONLY; see
+ * `src/config.ts`. No storage. Every user brings their own Yazio account. The
+ * only bindings are the rate limiters, which live entirely in `wrangler.jsonc`
+ * and need no provisioning — see `src/limits.ts`.
  */
 
 import { createMcpHandler, type McpHttpHandler } from "@modelcontextprotocol/server";
 
+import { readConfig } from "./config";
 import { allow, tokenKey, tooManyRequests, type Env } from "./limits";
 import { createServer } from "./mcp";
 import {
@@ -22,7 +24,13 @@ import {
   publicMcpUrl,
   sessionRejectedResponse,
 } from "./oauth";
-import { decodeSession } from "./session";
+import type { Session } from "./session";
+
+/** What `fetch` hands the MCP handler alongside the verified token. */
+interface RequestExtra {
+  session?: Session;
+  readOnly?: boolean;
+}
 
 /**
  * MCP answers on the bare origin, so the connector is added to Claude by host
@@ -47,11 +55,13 @@ const rejected = new Set<string>();
 
 const handler: McpHttpHandler = createMcpHandler((ctx) => {
   const token = ctx.authInfo?.token;
-  const session = token ? decodeSession(token) : null;
-  if (!session || !token) {
+  const extra = ctx.authInfo?.extra as RequestExtra | undefined;
+  if (!extra?.session || !token) {
     throw new Error("The MCP handler was reached without a valid session.");
   }
-  return createServer(session, () => rejected.add(token));
+  return createServer(extra.session, () => rejected.add(token), {
+    readOnly: extra.readOnly === true,
+  });
 });
 
 export default {
@@ -67,7 +77,8 @@ export default {
 
     if (url.pathname !== MCP_ROUTE) return new Response(null, { status: 404 });
 
-    const authInfo = await authorizeMcpRequest(request);
+    const config = readConfig(env);
+    const authInfo = await authorizeMcpRequest(request, config);
     if (authInfo instanceof Response) return authInfo;
 
     // Metered per session, never per IP: claude.ai calls arrive from shared
@@ -78,7 +89,12 @@ export default {
       return tooManyRequests("Too many requests for this session. Wait a minute and try again.");
     }
 
-    const response = await handler.fetch(request, { authInfo });
+    const response = await handler.fetch(request, {
+      authInfo: {
+        ...authInfo,
+        extra: { ...authInfo.extra, readOnly: config.readOnly } satisfies RequestExtra,
+      },
+    });
 
     // A POST carries exactly one reply, but the handler streams it: the tool
     // has not run yet when this resolves. Read it to the end so the tool's

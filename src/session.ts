@@ -3,10 +3,10 @@
  *
  * The connector stores nothing, so everything a tool call needs travels in the
  * bearer token: the Yazio token pair plus the two profile bits that would
- * otherwise cost a `/user` request on every call. It is base64url JSON, not a
- * signed blob — there is no server secret to sign with, and nothing here is a
- * claim the connector makes. The token *is* a Yazio session; whoever holds it
- * can use that account until it expires.
+ * otherwise cost a `/user` request on every call. This module encodes it as
+ * base64url JSON; `src/seal.ts` then encrypts it when `TOKEN_SECRET` is set.
+ * Without that secret the token *is* a readable Yazio session, and whoever holds
+ * it can use that account until it expires.
  */
 
 import type { Sex } from "./yazio/api";
@@ -26,13 +26,13 @@ export interface Session {
 
 const encoder = new TextEncoder();
 
-function bytesToBase64Url(bytes: Uint8Array): string {
+export function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-function fromBase64Url(value: string): Uint8Array {
+export function fromBase64Url(value: string): Uint8Array {
   const padded = value.replaceAll("-", "+").replaceAll("_", "/");
   return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
 }

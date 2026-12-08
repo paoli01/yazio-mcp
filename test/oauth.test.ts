@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 
 import worker from "../src/index";
+import type { Env } from "../src/limits";
 import { allowedRedirect, handleOAuthRequest, publicMcpUrl } from "../src/oauth";
 import {
   decodeBase64Url,
@@ -108,6 +109,9 @@ describe("offsetMinutes", () => {
   });
 });
 
+/** Anyone may sign in and tokens are unsealed: the upstream behaviour these tests pin down. */
+const OPEN: Env = { ALLOWED_EMAILS: "*" };
+
 describe("the refresh grant", () => {
   const realFetch = globalThis.fetch;
   const paths: string[] = [];
@@ -159,7 +163,7 @@ describe("the refresh grant", () => {
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
       }),
-      {},
+      OPEN,
     );
 
   it("spends the one-shot Yazio token on nothing but the refresh itself", async () => {
@@ -197,7 +201,7 @@ describe("the refresh grant", () => {
           client_secret: "hunter2",
         }),
       }),
-      {},
+      OPEN,
     );
     await issuedBy(response);
 

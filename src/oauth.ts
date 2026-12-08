@@ -10,15 +10,19 @@
  *   OAuth Client Secret → your Yazio password
  *
  * `/token` exchanges them for a real Yazio token and hands that back as the MCP
- * access token (see `src/session.ts`). Nothing is stored, no server secret
- * exists, and every user brings their own account.
+ * access token (see `src/session.ts`). Nothing is stored and every user brings
+ * their own account.
  *
- * The authorization code is a plain base64url blob rather than a signed one:
- * with no server secret there is nothing to sign with, and the code carries no
- * authority — it is only redeemable together with the Yazio password, and
- * `/token` refuses a code whose email is not the one presenting it. Discovery
- * documents and bearer parsing come from the MCP SDK, so they match the spec
- * the client checks against.
+ * Two secrets harden this (see `src/config.ts`). `ALLOWED_EMAILS` is checked
+ * before any credential reaches Yazio, so the Worker is not an open login proxy
+ * anyone can test passwords through. `TOKEN_SECRET` seals the tokens it issues
+ * (see `src/seal.ts`).
+ *
+ * The authorization code stays a plain base64url blob: it carries no authority,
+ * since it is only redeemable together with the Yazio password, and `/token`
+ * refuses a code whose email is not the one presenting it. Discovery documents
+ * and bearer parsing come from the MCP SDK, so they match the spec the client
+ * checks against.
  */
 
 import {
@@ -31,7 +35,9 @@ import {
   type AuthMetadataOptions,
 } from "@modelcontextprotocol/server";
 
+import { emailAllowed, readConfig, refusalReason, type Config } from "./config";
 import { allow, clientIp, RETRY_AFTER_HEADERS, type Env } from "./limits";
+import { seal, unseal } from "./seal";
 import {
   decodeBase64Url,
   decodeSession,
@@ -151,9 +157,9 @@ function oauthErrorResponse(
 }
 
 /** Plain-text page for setup mistakes, which must not be redirected onwards. */
-function setupError(message: string): Response {
+function setupError(message: string, status = 400): Response {
   return new Response(`${message}\n`, {
-    status: 400,
+    status,
     headers: { "content-type": "text/plain; charset=utf-8", ...CORS_HEADERS },
   });
 }
@@ -185,7 +191,7 @@ function readClientCredentials(
 
 // --- endpoints -------------------------------------------------------------
 
-function handleAuthorize(request: Request): Response {
+function handleAuthorize(request: Request, config: Config): Response {
   const params = new URL(request.url).searchParams;
   const redirectUri = params.get("redirect_uri");
   const state = params.get("state");
@@ -206,6 +212,10 @@ function handleAuthorize(request: Request): Response {
         `"OAuth Client ID" field and your Yazio password in "OAuth Client Secret".`,
     );
   }
+
+  // Refused here in plain text, before a code exists: an email that may not use
+  // this Worker never gets as far as /token, where its password would be sent.
+  if (!emailAllowed(config, email)) return setupError(refusalReason(config, email), 403);
 
   if (params.get("response_type") !== "code") {
     return redirectWithError(redirectUri, "unsupported_response_type", state);
@@ -251,24 +261,32 @@ async function fetchProfile(accessToken: string): Promise<Profile> {
  * but reconnecting by hand. The refresh token carries the profile for exactly
  * that reason, and this function then makes no further request.
  */
-async function issueTokens(token: YazioToken, profile?: Profile) {
+async function issueTokens(token: YazioToken, config: Config, profile?: Profile) {
   const session: Session = { ...token, ...(profile ?? (await fetchProfile(token.accessToken))) };
 
   return {
-    access_token: encodeSession(session),
+    access_token: await seal(encodeSession(session), config.tokenSecret, "access"),
     token_type: "Bearer",
     expires_in: Math.max(Math.floor((session.expiresAt - Date.now()) / 1000), 0),
     scope: SCOPE,
-    refresh_token: encodeBase64Url({
-      refreshToken: session.refreshToken,
-      country: session.country,
-      sex: session.sex,
-      timezoneOffsetMinutes: session.timezoneOffsetMinutes,
-    }),
+    refresh_token: await seal(
+      encodeBase64Url({
+        refreshToken: session.refreshToken,
+        country: session.country,
+        sex: session.sex,
+        timezoneOffsetMinutes: session.timezoneOffsetMinutes,
+      }),
+      config.tokenSecret,
+      "refresh",
+    ),
   };
 }
 
-async function handleToken(request: Request, env: Env): Promise<Response> {
+function notAllowed(config: Config, email: string): Response {
+  return oauthErrorResponse("invalid_client", refusalReason(config, email), 401);
+}
+
+async function handleToken(request: Request, env: Env, config: Config): Promise<Response> {
   if (request.method !== "POST") {
     return oauthErrorResponse("invalid_request", "The token endpoint only accepts POST.", 405);
   }
@@ -288,9 +306,10 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
 
   try {
     if (grantType === "refresh_token") {
-      const stored = decodeBase64Url<{ refreshToken?: string } & Partial<Profile>>(
-        form.get("refresh_token") ?? "",
-      );
+      const opened = await unseal(form.get("refresh_token") ?? "", config.tokenSecret, "refresh");
+      const stored = opened
+        ? decodeBase64Url<{ refreshToken?: string } & Partial<Profile>>(opened)
+        : null;
       if (!stored?.refreshToken) {
         return oauthErrorResponse("invalid_grant", "The refresh token is not valid.");
       }
@@ -317,10 +336,22 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
        * the Yazio email and password.
        */
       const { email, password } = readClientCredentials(form, request);
-      const renewed =
-        email && password ? await login(email, password) : await refresh(stored.refreshToken);
+      if (email && password) {
+        if (!emailAllowed(config, email)) return notAllowed(config, email);
+        return jsonResponse(await issueTokens(await login(email, password), config, profile));
+      }
 
-      return jsonResponse(await issueTokens(renewed, profile));
+      // Without credentials there is no email to check. That is only safe when
+      // anyone may sign in anyway, or when the refresh token is sealed — then it
+      // can only be one this Worker issued to an allowed email.
+      if (config.allowedEmails !== null && !config.tokenSecret) {
+        return oauthErrorResponse(
+          "invalid_grant",
+          "Renewing without credentials needs TOKEN_SECRET when ALLOWED_EMAILS is set. Reconnect the connector.",
+        );
+      }
+
+      return jsonResponse(await issueTokens(await refresh(stored.refreshToken), config, profile));
     }
 
     if (grantType !== "authorization_code") {
@@ -368,8 +399,11 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
         401,
       );
     }
+    // Checked again here: a code is just base64 and can be forged, so /authorize
+    // having refused this email is no guarantee.
+    if (!emailAllowed(config, email)) return notAllowed(config, email);
 
-    return jsonResponse(await issueTokens(await login(email, password)));
+    return jsonResponse(await issueTokens(await login(email, password), config));
   } catch (error) {
     if (error instanceof YazioApiError && (error.status === 400 || error.status === 401)) {
       // On a refused refresh the client must start the flow again, which only
@@ -397,6 +431,7 @@ export async function handleOAuthRequest(
   env: Env,
 ): Promise<Response | undefined> {
   const { pathname } = new URL(request.url);
+  const config = readConfig(env);
 
   const discovery = oauthMetadataResponse(request, metadataOptions(publicMcpUrl(request)));
   if (discovery) return discovery;
@@ -407,9 +442,9 @@ export async function handleOAuthRequest(
 
   switch (pathname) {
     case "/authorize":
-      return handleAuthorize(request);
+      return handleAuthorize(request, config);
     case "/token":
-      return handleToken(request, env);
+      return handleToken(request, env, config);
     case "/register":
       // Claude falls back to the configured credentials when DCR is refused.
       return oauthErrorResponse(
@@ -448,13 +483,21 @@ export function sessionRejectedResponse(request: Request): Response {
   });
 }
 
-export function authorizeMcpRequest(request: Request): Promise<AuthInfo | Response> {
+/**
+ * The verified token info. The decoded session rides along in `extra`, so the
+ * MCP handler never has to open the token a second time.
+ */
+export function authorizeMcpRequest(
+  request: Request,
+  config: Config,
+): Promise<AuthInfo | Response> {
   const gate = requireBearerAuth({
     requiredScopes: [SCOPE],
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(publicMcpUrl(request)),
     verifier: {
-      verifyAccessToken(token: string): Promise<AuthInfo> {
-        const session = decodeSession(token);
+      async verifyAccessToken(token: string): Promise<AuthInfo> {
+        const opened = await unseal(token, config.tokenSecret, "access");
+        const session = opened ? decodeSession(opened) : null;
         if (!session) {
           throw new OAuthError(
             OAuthErrorCode.InvalidToken,
@@ -462,12 +505,13 @@ export function authorizeMcpRequest(request: Request): Promise<AuthInfo | Respon
           );
         }
 
-        return Promise.resolve({
+        return {
           token,
           clientId: "yazio",
           scopes: [SCOPE],
           expiresAt: Math.floor(session.expiresAt / 1000),
-        });
+          extra: { session },
+        };
       },
     },
   });

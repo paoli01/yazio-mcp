@@ -236,12 +236,18 @@ export interface NutrientHistory {
  * Product cards, shared by every request this isolate serves.
  *
  * Reading a diary day needs one product per entry and Yazio has no bulk product
- * endpoint, so this cache is what keeps a repeated day cheap. Nothing personal
- * goes in it, and it disappears with the isolate.
+ * endpoint, so this cache is what keeps a repeated day cheap. It disappears with
+ * the isolate.
+ *
+ * It is keyed by product id alone and shared by every user of the Worker, so a
+ * user's private product must never go in: the next caller holding that id would
+ * read it from here without Yazio checking who owns it. `cacheProduct` enforces
+ * that, so only public catalogue products are shared.
  */
 const productCache = new Map<string, { product: Product; expiresAt: number }>();
 
-function cacheProduct(product: Product): void {
+export function cacheProduct(product: Product): void {
+  if (product.isPrivate) return;
   if (productCache.size >= PRODUCT_CACHE_LIMIT) {
     // Oldest insertion first; good enough to bound memory.
     const oldest = productCache.keys().next();
@@ -250,7 +256,7 @@ function cacheProduct(product: Product): void {
   productCache.set(product.id, { product, expiresAt: Date.now() + PRODUCT_TTL_MS });
 }
 
-function cachedProduct(productId: string): Product | null {
+export function cachedProduct(productId: string): Product | null {
   const hit = productCache.get(productId);
   if (!hit) return null;
   if (hit.expiresAt <= Date.now()) {
@@ -471,8 +477,9 @@ export class YazioService {
    * Create a product of the user's own and hand back its id.
    *
    * The new product does not turn up in `search_products` until Yazio rebuilds
-   * its catalogue, so it is cached here right away: `get_product` and
-   * `log_food` work with it from the next call on.
+   * its catalogue, but Yazio serves it by id at once, so `get_product` and
+   * `log_food` work with it from the next call on. It is private, so it stays out
+   * of the shared product cache.
    */
   async createProduct(input: NewProduct): Promise<Product> {
     const name = input.name.trim();
@@ -523,7 +530,6 @@ export class YazioService {
       servings,
     });
 
-    cacheProduct(product);
     return product;
   }
 
