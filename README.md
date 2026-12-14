@@ -115,7 +115,19 @@ codex mcp login yazio
 
 Codex keeps the secret in `~/.codex/config.toml`, so keep that file private.
 
-If you don't have password (e.g. registered via Google), reset it [here](https://www.yazio.com/en/app/account/forgot-password).
+### Signed up with Apple or Google?
+
+The connector signs in with a Yazio email and password. An account created with **Sign in with
+Apple** or Google has no password yet, but you can give it one without losing anything:
+
+1. **Find the email Yazio knows you by.** With Apple's _Hide My Email_ it is a relay address ending
+   in `@privaterelay.appleid.com`, not your real one. On an iPhone: Settings → your name → **Sign in
+   with Apple** → Yazio (or search Yazio in the Passwords app).
+2. **Ask for a reset** on Yazio's [forgot password page](https://www.yazio.com/en/app/account/forgot-password)
+   with that address. Apple forwards the email to your real inbox.
+3. **Set a password** from the link in that email.
+4. **Use the relay address everywhere the connector wants your email**: `ALLOWED_EMAILS`, the OAuth
+   Client ID, and `YAZIO_EMAIL` for the local scripts. Your real address will be refused.
 
 ## Tools
 
