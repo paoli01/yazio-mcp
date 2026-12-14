@@ -12,6 +12,16 @@ ChatGPT and Codex — the client calls it from its side, so there is nothing to 
 > Albert Zuev. It adds an email allowlist, optional token encryption and a read-only mode, and stops
 > private products leaking between users through a shared cache. See [Security](#security).
 
+> [!IMPORTANT]
+> **Unofficial project.** It is not made, endorsed or supported by YAZIO GmbH, and is not
+> affiliated with it. "Yazio" is used only to say which service it talks to; the name and logo
+> belong to their owner. It relies on Yazio's private, undocumented API, which may change, break or
+> be closed at any time, and using it may conflict with Yazio's terms of service. It is meant for
+> people reading and logging **their own** diary, each with their own account on their own Worker —
+> not for running as a hosted service for others. Use it at your own risk; the software comes with
+> no warranty (see [LICENSE](LICENSE)). If you represent Yazio and want something changed or taken
+> down, open an issue.
+
 ## Setup
 
 ### 1. Deploy
